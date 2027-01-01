@@ -1,53 +1,32 @@
 #!/usr/bin/env bash
+set -euo pipefail
 export PATH=$PATH:/usr/local/bin/:/usr/bin
 
-#
-# CREATE DAILY SNAPSHOT
-#
+metadata() {
+  curl -fsS --noproxy '*' --connect-timeout 5 --max-time 15 \
+    -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/instance/$1"
+}
 
-# get the device name for this vm
-DEVICE_NAME="$(curl -s "http://metadata.google.internal/computeMetadata/v1/instance/disks/0/device-name" -H "Metadata-Flavor: Google")"
-
-# get the zone that this vm is in
-INSTANCE_ZONE="$(curl -s "http://metadata.google.internal/computeMetadata/v1/instance/zone" -H "Metadata-Flavor: Google")"
-
-# strip out the zone from the full URI that google returns
-INSTANCE_ZONE="${INSTANCE_ZONE##*/}"
-
-# create a datetime stamp for filename
-DATE_TIME="$(date "+%Y%m%d%H%M%S")"
-
-# create the snapshot
-echo "$(gcloud compute disks snapshot ${DEVICE_NAME} --snapshot-names ${DEVICE_NAME}-${DATE_TIME} --zone ${INSTANCE_ZONE})"
-
-
-
-#
-# DELETE OLD SNAPSHOTS (OLDER THAN 7 DAYS)
-#
-
-# get a list of existing snapshots
-SNAPSHOT_LIST="$(gcloud compute snapshots list --uri)"
-
-# loop through the snapshots
-echo "${SNAPSHOT_LIST}" | while read line ; do
-
-   # get the snapshot name from full URL that google returns
-   SNAPSHOT_NAME="${line##*/}"
-
-   # get the date that the snapshot was created
-   SNAPSHOT_DATETIME="$(gcloud compute snapshots describe ${SNAPSHOT_NAME} | grep "creationTimestamp" | cut -d " " -f 2 | tr -d \')"
-   
-   # format the date
-   SNAPSHOT_DATETIME="$(date -d ${SNAPSHOT_DATETIME} +%Y%m%d)"
-
-   # get the expiry date for snapshot deletion (currently 7 days)
-   SNAPSHOT_EXPIRY="$(date -d "-7 days" +"%Y%m%d")"
-
-   # check if the snapshot is older than expiry date
-   if [ $SNAPSHOT_EXPIRY -ge $SNAPSHOT_DATETIME ]; 
-        then
-	 # delete the snapshot
-         echo "$(gcloud compute snapshots delete ${SNAPSHOT_NAME} --quiet)"
-   fi   
-done
+disk=$(metadata disks/0/device-name)
+zone=$(metadata zone)
+zone=${zone##*/}
+[[ $disk =~ ^[a-z][a-z0-9-]*$ && $zone =~ ^[a-z][a-z0-9-]*$ ]] || exit 1
+project=$(curl -fsS --noproxy '*' --connect-timeout 5 --max-time 15 -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/project/project-id)
+[[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || exit 1
+compute() { gcloud compute "$@" --project "$project"; }
+# A device name can be a custom attachment alias. Resolve the backing disk
+# from this instance, and fail closed on an unexpected type or location.
+vm=$(metadata name)
+[[ $vm =~ ^[a-z][a-z0-9-]*$ ]] || exit 1
+source_uri=$(compute instances describe "$vm" --zone "$zone" --flatten='disks[]' --filter="disks.deviceName=$disk" --format='value(disks.source)')
+[[ $source_uri == */projects/"$project"/zones/"$zone"/disks/* && $source_uri != *$'\n'* ]] || exit 1
+disk=${source_uri##*/}
+[[ $disk =~ ^[a-z][a-z0-9-]*$ ]] || exit 1
+disk_id=$(compute disks describe "$disk" --zone "$zone" --format='value(id)')
+[[ $disk_id =~ ^[0-9]+$ ]] || exit 1
+name="${disk:0:48}-$(date -u +%Y%m%d%H%M%S)"
+compute disks snapshot "$disk" --snapshot-names "$name" --zone "$zone"
+[[ $(compute snapshots describe "$name" --format='value(status)') == READY ]] || exit 1
+[[ $(compute snapshots describe "$name" --format='value(sourceDiskId)') == "$disk_id" ]] || exit 1
+# Retention is deliberately separate. Never expire other backups here.
+printf 'Verified snapshot %s. No backups removed.\n' "$name"
